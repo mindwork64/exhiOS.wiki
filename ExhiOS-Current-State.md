@@ -1,9 +1,10 @@
 # ExhiOS — текущее состояние
 
-Снимок: **2026-11-09**  
-Репозиторий: https://github.com/mindwork64/exhiOS  
-Ветка: `main`  
-Кодовый checkpoint: P0–P6 закрыты по применимым runtime/host evidence; P5.1–P5.7 приняты (#405); P6 VFS/RAMFS принят (#412). P7.2–P7.4 реализованы; P7.1 теперь использует production `exhi-task::Scheduler` для lifecycle init и отдельного kernel reaper, включая cleanup после `Exit` и CPL3 fault. Подтверждённый HEAD `8f0b4bf5f854` прошёл полный build (50 шагов, 0 Rust warnings) и все 21 QEMU runtime сценарий в [CI #484](https://github.com/mindwork64/exhiOS/actions/runs/42597997791). Production runtime пока поддерживает один user process; multi-process creation/dispatch остаётся открытой частью P7.1.
+Снимок: **2026-11-10**
+Репозиторий: https://github.com/mindwork64/exhiOS
+Рабочая ветка: `main` (self-hosted Actions #513 passed (build + complete QEMU runtime)).
+
+P0–P6 сохранены. P7 code path включает двухслотовый process manager, capability-gated `SpawnWorker`, независимые address space/kernel stack/FX state, deferred reaper cleanup, `FileRead` из kernel RAMFS и shell-команды `config`/`spawn`. Serial QEMU driver расширен проверкой запуска worker и очистки обоих процессов. Эта версия не собиралась и не запускалась в QEMU/CI; `cargo`, `rustfmt` и `clippy-driver` в локальном контейнере отсутствуют.
 
 ## Закрыто и проверено в QEMU
 
@@ -344,21 +345,48 @@ P5.1–P5.7 реализованы. Общие x86-64 Ring 3 entry, SYSCALL entr
 
 ### P7 — Userland: состояние
 
-**P7.1 — init: частично готово.** ET_EXEC init загружается в private address space с RX code, RW+NX stack и guard page и исполняется в Ring 3. Production runtime уже использует `exhi-task::Scheduler`: регистрирует init как user task и заблокированный kernel-reaper task; `Yield` проходит через scheduler, `Exit` переводит init в Finished и передаёт управление reaper. Проверенный CPL3 fault path делает явный `SWAPGS`, переводит init в Finished и также передаёт управление reaper. Reaper работает на отдельном guarded kernel stack, восстанавливает kernel CR3, освобождает address space/frames и удаляет Finished task record после switch-away. Всё это прошло QEMU в CI #484. Ограничение: production runtime пока регистрирует только один user process, поэтому `Yield` продолжает init, когда нет другого Ready user task; spawn и multi-process dispatch ещё не реализованы. P5.6 остаётся отдельным двухзадачным scheduler smoke test.
+**P7.1 — частично реализовано, runtime-приёмка pending.** ET_EXEC init загружается в private address space с RX code, RW+NX stack и guard page и исполняется в Ring 3. Production runtime использует `exhi-task::Scheduler`, двухслотовый process registry и отдельные LoadedProcess/address space, guarded kernel stack и FXSAVE state для каждого процесса. Init получает capability `TaskSpawn` и может через syscall `SpawnWorker` создать один встроенный worker, не завершаясь сам. Worker получает только `TaskYield`, `TaskExit` и `ConsoleWrite`; его запуск/выход планируется общим scheduler. `Exit` и validated CPL3 faults переводят только текущий процесс в Finished; reaper восстанавливает kernel CR3 и после switch-away освобождает ресурсы всех завершённых процессов и task records. Shell command `spawn` и serial QEMU сценарий добавлены; нормальный сценарий требует завершения worker, отказа второго `spawn` из-за занятого слота и очистки обоих процессов. Добавлен отдельный `process-worker-fault-smoke-test`: worker вызывает CPL3 `UD2`, kernel должен вернуть управление живому init, serial driver проверяет ответ `hostname`, затем reaper должен очистить оба процесса. Оба runtime-сценария пока не запускались. Специальная сборка userland для faulting worker прошла, Clippy для userland и kernel worker-fault feature также прошёл. Предыдущая single-process/reaper реализация принята в QEMU CI #484, но новая динамическая multi-process реализация ещё не запускалась в QEMU/CI. P5.6 остаётся отдельным архитектурным scheduler smoke test.
 
-**P7.2 — libexhi: готово.** `no_std` wrappers: `console_write`, `console_read`, `yield_now`, `exit`; стабильные syscall numbers и decoding kernel errors. CI #435 подтвердил использование в Ring 3.
+**P7.2 — libexhi: интерфейсы реализованы, новая часть runtime не проверена.** `no_std` wrappers: `console_write`, `console_read`, `file_read`, `spawn_worker`, `yield_now`, `exit`; общий dispatcher проверяет capability до вызова service adapter. Clippy прошёл для workspace lib/bin targets и всех шести feature-наборов: `process-runtime`, `process-shell-smoke-test`, `process-multi-smoke-test`, `process-fault-smoke-test`, `process-run-smoke-test`, `process-load-smoke-test`, `process-worker-fault-smoke-test`. Userland `worker-fault-smoke-test` отдельно собран и прошёл Clippy. Unit tests dispatcher не запускались.
 
-**P7.3 — serial shell: готово.** Интерактивная консоль Ring 3 с line editing, CR/LF/CRLF, Backspace/DEL, Ctrl+C/D, ограничением 127 байт и командами `help`, `hostname`, `version`, `echo`, `clear`, `config`, `exit`. QEMU serial-socket interaction accepted в CI #447.
+**P7.3 — serial shell: реализован.** Интерактивная консоль Ring 3 с line editing, CR/LF/CRLF, Backspace/DEL, Ctrl+C/D, ограничением 127 байт и командами `help`, `hostname`, `version`, `echo`, `clear`, `config`, `spawn`, `exit`. Сценарий проверки `spawn` добавлен, но runtime не запускался.
 
-**P7.4 — конфигурация: готова для embedded config.** `exhi-config` — bounded allocation-free UTF-8 key/value parser; init применяет hostname/prompt/version, invalid config безопасно переключается на defaults. CI #447 passed. Persistent VFS config loading — future work.
+**P7.4 — конфигурация: реализована для RAMFS.** `exhi-config` разбирает bounded allocation-free UTF-8 key/value; init читает `/etc/exhi.conf` через capability-gated `FileRead`, применяет hostname/prompt/version и переключается на defaults при malformed/duplicate known settings. RAMFS volatile; persistent VFS storage remains future work.
 
-### Последняя проверенная точка CI
+### Последняя принятая CI-точка до динамического SpawnWorker
 
-- HEAD: [8f0b4bf](https://github.com/mindwork64/exhiOS/commit/8f0b4bf5f854b06b2f4d9452b408baf5a0a719d9).
+- HEAD CI #484: [8f0b4bf](https://github.com/mindwork64/exhiOS/commit/8f0b4bf5f854b06b2f4d9452b408baf5a0a719d9).
 - CI [#484](https://github.com/mindwork64/exhiOS/actions/runs/42597997791): build — success (50 job steps, 0 Rust warning lines); QEMU runtime — success (27 completed job steps, including all 21 runtime scenarios).
-- P7.1 runtime markers in #484: init syscall/Exit reaper path passed; invalid-opcode vector 6 was captured; kernel reaper started on its dedicated stack; init address space, user frames and Finished task record were reclaimed; QEMU exited with status 33.
-- Feature-specific build gates now keep loader, Ring 3, syscall and shell-only code out of unrelated smoke configurations. The complete CI build matrix is warning-free.
+- P7.1 runtime markers in #484 подтвердили single-init syscall/Exit reaper path и cleanup адресного пространства, frames и task record. Это не является runtime-доказательством нового SpawnWorker.
+- После #484 в P7 внесены code-only изменения; новых CI/QEMU запусков не было. Пользователь локально подтвердил сборку обоих userland ELF и успешный Clippy для workspace lib/bin и всех шести P7 kernel feature-конфигураций (`process-runtime`, `process-shell-smoke-test`, `process-multi-smoke-test`, `process-fault-smoke-test`, `process-run-smoke-test`, `process-load-smoke-test`). В старых модулях остаются Clippy warnings; unit tests не запускались.
 
 ### Ближайшая задача
 
-P7.1: довести production runtime от одного init до нескольких user processes. Следующий этап — process registry/creation path, отдельные LoadedProcess/address-space/kernel-stack/FX/context state для каждого процесса, общая dispatch/termination логика без привязки к `INIT_PROCESS`, и реальное переключение двух production user tasks через `Yield`. Отдельный QEMU сценарий должен проверить два user processes, capability-gated services, CR3/TSS/GS/FX switching, exit/fault и reaper reclamation.
+Runtime-приёмка P7.1: проверить `spawn` из Ring 3 shell, переключение init/worker через `Yield`, capabilities worker, возврат управления init после worker Exit, reaper cleanup обоих процессов и rollback неудачного spawn. Также нужно проверить production fault path при наличии двух процессов. До получения этих логов P7.1 остаётся открытым.
+
+### Последняя локальная проверка worker-fault пути — 2026-11-10
+
+- На HEAD [9b63adf](https://github.com/mindwork64/exhiOS/commit/9b63adf625512e2429110a1c89f0ed5d06060dcc) пользователь выполнил `cargo fmt` и повторный Clippy для `process-worker-fault-smoke-test`; команда завершилась успешно.
+- Исправлен критичный переход GS при восстановлении init после CPL3 fault worker: перед `IRETQ` к другому Ring 3 процессу выполняется `SWAPGS`, чтобы следующая инструкция `SYSCALL` переключилась на доверенный kernel GS. При неожиданном возврате/ошибке `user::enter_user` GS восстанавливается обратно в kernel layout. Reaper продолжает работу в kernel GS.
+- Clippy сообщил 20 legacy-предупреждений в существующих модулях ядра и не сообщил новых предупреждений в process-runtime/fault-recovery коде.
+- Ни QEMU, ни CI, ни unit tests после этого исправления не запускались. Проверка подтверждает только форматирование и lint/компиляцию; динамический spawn, возврат к init, fault recovery и reaper cleanup всё ещё требуют runtime-логов.
+
+### Проверка capability gate для worker — код добавлен, lint ожидается
+
+- Worker теперь вызывает `spawn_worker()` при отсутствии capability `TaskSpawn` и требует точный результат `SyscallError::AccessDenied`. При любом другом результате он сообщает об ошибке и завершает работу.
+- Проверка включена в оба режима: нормальный worker до yield/exit и fault-worker до выполнения `UD2`.
+- Обычный shell QEMU-драйвер и worker-fault драйвер ожидают отдельный маркер успешного отказа. Это позволяет отличить отказ capability gate от ошибки из-за исчерпания process slots.
+- Изменения кода внесены; Clippy для обычного и fault-mode userland ещё не запускался. QEMU/CI не запускались. P7 остаётся открытым.
+
+### Worker TaskSpawn denial — lint checkpoint 2026-11-10
+
+- Пользователь выполнил `cargo fmt`, затем обе команды Clippy:
+  - `cargo clippy -p exhi-init --bins --target x86_64-unknown-none`
+  - `cargo clippy -p exhi-init --bins --target x86_64-unknown-none --features worker-fault-smoke-test`
+- Обе завершились успешно, без предупреждений. Проверка точного `SyscallError::AccessDenied` включена в обычный и fault-mode worker.
+- Serial QEMU assertions не запускались; runtime-подтверждения capability gate и fault recovery пока нет.
+
+
+## Актуализация P7 — 2026-11-10
+
+Self-hosted Actions [#513](https://github.com/mindwork64/exhiOS/actions/runs/42829639418) passed: build and complete QEMU runtime jobs. Динамический SpawnWorker, TaskSpawn denial, worker rollback/slot reuse, worker fault recovery с живым init, multi-process scheduler/reaper, интерактивная shell и конфигурация подтверждены runtime. Для устранения stack overflow при spawn process/reaper kernel stack увеличен до 17 страниц: одна guard page + 16 usable pages (64 KiB). P7.1–P7.4 приняты в текущем BSP/single-CPU scope. SMP и persistent storage остаются вне этого результата.

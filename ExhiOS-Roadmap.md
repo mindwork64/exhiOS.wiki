@@ -245,50 +245,47 @@ Scope boundary: userland file-open/read/write syscalls and persistent on-disk fi
 
 ## P7 — Userland
 
-### P7.1 — First user process (`init`) — implementation in progress
+### P7.1 — Production process creation and lifecycle
 
-- [x] Bounded fixed-address ELF64 ET_EXEC loader in `arch::x86_64::process`: PT_LOAD validation, private address space, RX/RW+NX permissions, zero-filled BSS, four-page user stack and an unmapped guard page.
-- [x] Reverse-order rollback and explicit ownership of user data frames and private page-table frames.
-- [x] Default build selects `process-runtime`, embeds `exhi-init` and enters it in Ring 3 through the common IRETQ path.
-- [x] Dedicated supervisor init and reaper kernel stacks with guard pages, TSS.RSP0, initialized FXSAVE images and shared BSP SYSCALL entry.
-- [x] Production `exhi-task::Scheduler` lifecycle integration: register init as a user task, register a blocked kernel-reaper task, route `Yield` through scheduler decisions, and route `Exit` through Finished → reaper wake → idle dispatch.
-- [x] Validated CPL3 fault termination uses the same deferred reclamation path. The IDT entry explicitly executes `SWAPGS` before updating the trusted GS-relative syscall context, marks init Finished, and switches to the kernel reaper.
-- [x] Reaper executes on its dedicated guarded supervisor stack, restores kernel CR3, destroys the loaded process/address space, releases owned frames/page tables and removes the Finished scheduler record after switch-away.
-- [x] QEMU production-runtime evidence: [CI #484](https://github.com/mindwork64/exhiOS/actions/runs/42597997791) passed the full build matrix (50 build-job steps, zero Rust warnings) and all 21 runtime scenarios. The #UD scenario verified vector 6, reaper start, address-space/frame/task-record reclamation and expected QEMU debug-exit status 33.
-- [x] Task-switch-aware exception bounds: `user::activate_kernel_stack` validates the selected supervisor stack and active address space, then updates TSS.RSP0 and the bounds consumed by CPL3 exception-frame validation. The P5.6 context selector uses it after changing CR3.
-- [ ] Add production multi-process support: process creation/registry and independent LoadedProcess/address-space/kernel-stack/FX/context ownership for more than the single init user task.
-- [ ] Generalize dispatch, console services, Exit and fault termination to the current registered user process instead of the current init-specific globals. Prove that production `Yield` switches between two Ready user processes.
+- [x] The two-slot production registry and per-process LoadedProcess/address-space, guarded kernel-stack, FXSAVE and scheduler records are runtime-verified.
+- [x] Capability-gated `SpawnWorker`: init alone receives `TaskSpawn`; worker receives only `TaskYield`, `TaskExit` and `ConsoleWrite`. The worker's explicit spawn attempt returned `AccessDenied` in both normal and fault modes.
+- [x] `Exit` and validated CPL3 faults mark only the current process Finished; the dedicated reaper restores kernel mappings, releases Finished resources and reaps task records after switch-away.
+- [x] Serial QEMU verified normal worker startup/yield/exit, occupied-slot rejection, cleanup of both records, and rollback after a post-activation setup failure followed by successful slot reuse.
+- [x] Separate worker-fault QEMU mode forced CPL3 `UD2`, verified init remained responsive to `hostname`, and confirmed reaper cleanup of both process records.
 
-**Remaining P7.1 blocker:** production runtime now uses the scheduler and reaper for init lifecycle, but only one user process is registered. With no second Ready user task, `Yield` returns the scheduler's `Continue` decision and resumes init. The P5.6 two-user-task QEMU adapter remains a separate scheduler test, not a production multi-process workload. Add a two-process test through the production runtime before closing P7.1.
+### P7.2 — libexhi
 
-Evidence: loader and basic syscall sequence — CI #430/#435; shell/config — CI #447; latest production Exit/fault/reaper and warning-free full matrix — [CI #484](https://github.com/mindwork64/exhiOS/actions/runs/42597997791), HEAD [8f0b4bf](https://github.com/mindwork64/exhiOS/commit/8f0b4bf5f854b06b2f4d9452b408baf5a0a719d9).
+- [x] `no_std` wrappers include `console_write`, `console_read`, `file_read`, `spawn_worker`, `yield_now` and `exit`; ABI, wrapper and syscall-dispatcher unit tests passed in Actions #513.
 
-### P7.2 — System-call support library (`libexhi`)
+### P7.3 — serial shell
 
-- [x] `no_std` wrappers for `console_write`, non-blocking `console_read`, `yield_now` and `exit`.
-- [x] Stable ABI numbers and decoding of kernel error return values.
-- [x] Unit tests and Ring 3 QEMU execution through the shared x86-64 SYSCALL entry.
+- [x] Bounded COM1 shell with `spawn` passed the interactive QEMU serial-driver scenario, including command handling, line editing, Ctrl+C, config output and exit.
 
-Evidence: CI #435 passed the wrapper tests and the QEMU init syscall sequence.
+### P7.4 — configuration
 
-### P7.3 — Interactive serial shell
+- [x] Init reads `/etc/exhi.conf` through capability-gated `FileRead` from kernel RAMFS, applies `hostname`, `prompt` and `version`, and passes the shell runtime scenario. Bounded parser tests passed.
+- [x] RAMFS remains volatile and kernel-populated; persistent storage and FileWrite are outside P7.
 
-- [x] Ring 3 init reads COM1 through capability-gated non-blocking `ConsoleRead` and writes through validated `ConsoleWrite`.
-- [x] CR/LF/CRLF, backspace/DEL, Ctrl+C, Ctrl+D, bounded 127-byte command line and overflow bell.
-- [x] Commands: `help`, `hostname`, `version`, `echo`, `clear`, `config`, `exit`.
-- [x] QEMU serial-socket interaction verifies echo, line editing, Ctrl+C, command output, configuration display and clean exit.
-
-Evidence: CI #447 passed the interactive QEMU shell scenario.
-
-### P7.4 — Basic utilities and configuration format
-
-- [x] `exhi-config`: bounded allocation-free UTF-8 `key=value` parser; comments, whitespace trimming, CRLF, line/key/value limits and structured line-numbered errors.
-- [x] Init applies `hostname`, `prompt`, and `version`; malformed or duplicate known settings safely fall back to built-in defaults.
-- [x] The `config` command prints the active settings; parser and QEMU checks passed in CI #447.
-- [ ] Load configuration from VFS through a userland filesystem syscall. Current configuration remains embedded in the init image.
-
+**Validation:** GitHub Actions [run #513](https://github.com/mindwork64/exhiOS/actions/runs/42829639418) passed on self-hosted runner `eqstream`: build job success and the complete QEMU runtime job success (30 completed steps). This includes the new worker rollback/slot-reuse test, normal worker capability/yield/exit test, worker-fault recovery with live init, production two-process scheduler/reaper test, and the existing platform smoke tests. P7.1–P7.4 are accepted for the current BSP/single-CPU implementation. Persistent storage and SMP are not implied.
 ## Current platform boundaries
 
 - Production first-process runtime and the shared syscall CPU-local context are BSP/single-CPU only.
 - AP-local GS setup, SMP scheduling/TLB shootdown, user TLS and NMI/exception handling during the SWAPGS transition are not claimed.
 - The initial VFS is in-memory RAMFS; persistent storage and userland filesystem syscalls remain future work.
+
+### 2026-11-10 — Fault-recovery GS transition correction
+
+- The CPL3 worker-fault handoff now restores the user GS layout with `SWAPGS` before returning to a still-Ready Ring 3 init process. If the user-entry transfer unexpectedly returns or rejects its frame, the path restores trusted kernel GS before reporting the fatal handoff failure. The reaper path does not switch back to user GS.
+- User ran `cargo fmt` and the kernel `process-worker-fault-smoke-test` Clippy configuration successfully on [9b63adf](https://github.com/mindwork64/exhiOS/commit/9b63adf625512e2429110a1c89f0ed5d06060dcc). The only reported kernel warnings are 20 existing suggestions in legacy modules.
+- This verifies compilation/linting, not runtime behavior. Worker-fault and normal spawn/reaper QEMU scenarios remain unexecuted; P7 stays open.
+
+### P7.1 — Worker capability-denial regression coverage (2026-11-10)
+
+- The worker now attempts `SpawnWorker` and requires the exact `AccessDenied` response before continuing. This is checked in both the normal yield/exit path and the fault-injection path before `UD2`.
+- Both QEMU serial drivers now require the explicit `TaskSpawn denied as expected` marker. This proves the capability gate rejects the syscall before the process-slot allocator can return a generic resource error.
+- Code is committed; userland Clippy and runtime scenarios remain pending. This does not change P7 acceptance state.
+
+### 2026-11-10 — Worker capability-denial lint passed
+
+- User ran `cargo fmt` and Clippy for `exhi-init --bins` in both the default configuration and with `worker-fault-smoke-test`. Both completed successfully with no warnings.
+- The exact `TaskSpawn → AccessDenied` assertion is now lint-clean in both worker paths. Runtime confirmation by the serial QEMU drivers remains pending; P7 is still open.

@@ -505,3 +505,67 @@ Implementation:
 - CI [#484](https://github.com/mindwork64/exhiOS/actions/runs/42597997791), HEAD [8f0b4bf](https://github.com/mindwork64/exhiOS/commit/8f0b4bf5f854b06b2f4d9452b408baf5a0a719d9): build job passed all 50 steps with zero Rust warning lines; QEMU job passed all 27 job steps, including 21 runtime scenarios. The production user-fault scenario observed #UD vector 6, the reaper start marker, full init address-space/frame/task-record reclamation and expected debug-exit status 33. Normal init Exit and interactive shell reaping also passed.
 - Feature-specific module/API gates were narrowed to the smoke/runtime variants that actually use them. This removes feature-matrix `dead_code` noise without suppressing warnings; the final full build log contains no `warning:` lines.
 - P7.1 remains open for production multi-process support. Current globals/service adapters represent one init process; no spawn/registry for a second production user process exists yet. The separate P5.6 two-user-task runtime remains a scheduler architecture test.
+
+
+## 2026-11-10 — P7 dynamic worker creation and shell coverage
+
+- Added stable `SpawnWorker = 6` and `TaskSpawn = 11`. The shared dispatcher denies spawn before entering the service unless the active process holds the grant.
+- Added `libexhi::spawn_worker()` and the init shell command `spawn`. Init alone receives `TaskSpawn`; the worker receives only yield, exit and console-write capabilities.
+- Kernel worker creation loads the embedded ELF into a free resource slot, creates its private address space, installs and records its guarded kernel stack, initializes FXSAVE, registers the task and restores the caller's process context before returning.
+- Process registry slot selection is aligned with the matching static resource slot. Stack guard installation is tracked per slot to avoid duplicate installation on retry.
+- Updated the build script to build both ELF targets and extended the serial shell driver to verify worker execution and final reaper cleanup of both process records.
+- Updated the P7 roadmap and architecture pages. This was a code-only update: no GitHub Actions, QEMU, Cargo build/tests or Clippy were run. Local Rust formatting tools were unavailable.
+
+
+## 2026-11-10 — P7 dynamic worker creation: local lint checkpoint
+
+- User ran `cargo fmt` after syncing the P7 dynamic-worker implementation.
+- User built the two embedded userland images successfully with `cargo build -p exhi-init --bin exhi-init --bin exhi-worker --target x86_64-unknown-none`.
+- Clippy completed successfully for `cargo clippy --workspace --lib --bins --target x86_64-unknown-none`, the production `process-runtime` feature, `process-shell-smoke-test`, and `process-multi-smoke-test`.
+- The feature-specific multi-process Clippy pass initially reported one `dead_code` warning for `run_init`, because that feature enters through `run_process_pair`. The entry point was cfg-gated out of the process-pair build; the user reran Clippy and confirmed that warning disappeared.
+- Clippy then completed successfully for `process-fault-smoke-test`, `process-run-smoke-test` and `process-load-smoke-test` as well. The six P7 kernel feature configurations and the common workspace library/binary targets now all pass Clippy. Remaining warnings are pre-existing suggestions in allocator, ELF and baseline architecture modules, not the new P7 process-runtime path.
+- No unit tests, GitHub Actions or QEMU runs were performed. P7 runtime acceptance remains pending.
+
+
+## 2026-11-10 — P7 worker fault recovery coverage added (runtime pending)
+- User verified the dedicated fault-mode userland build, userland Clippy, and kernel `process-worker-fault-smoke-test` Clippy. All completed successfully; kernel warnings remain limited to legacy modules. The runtime interaction driver was not run.
+
+- Extended the normal shell QEMU driver to issue a second `spawn` after the first worker exits; it requires a clean "could not be started" result while the Finished worker still occupies its slot, then verifies normal init exit/reaper cleanup.
+
+
+- Added the `process-worker-fault-smoke-test` kernel feature and `worker-fault-smoke-test` userland build feature. In this mode the embedded worker emits its startup marker and executes `UD2` from CPL3.
+- The user-fault handoff records the fault vector only when the current scheduler task is named `worker`; the shared scheduler fault path must select the still-Ready init task instead of waking the reaper prematurely.
+- Added a reaper acceptance condition requiring vector 6, both process records reclaimed, and an empty registry. A serial driver waits for the fault, issues `hostname` to prove init resumed, then sends `exit` and waits for final cleanup.
+- Added `EXHIOS_PROCESS_WORKER_FAULT_TEST=1` support to the build and QEMU runner scripts. Code-only addition; Clippy is pending and no QEMU or CI job was run.
+
+## 2026-11-10 — Worker fault recovery: GS transition fix and lint pass
+
+- Static review found a context-sensitive GS-base bug in the worker-fault handoff. The user exception path enters trusted kernel GS with `SWAPGS`; when the scheduler selects a still-Ready init process, the return path must restore the user GS layout before `IRETQ`, otherwise the resumed process's next `SYSCALL` would swap the wrong bases.
+- Updated the alternate-process handoff to execute `SWAPGS` before `user::enter_user`. If that transfer unexpectedly returns or rejects the entry frame, the code swaps back to trusted kernel GS before the fatal error path. The reaper handoff remains in kernel GS.
+- User synced [9b63adf](https://github.com/mindwork64/exhiOS/commit/9b63adf625512e2429110a1c89f0ed5d06060dcc), ran `cargo fmt`, and successfully ran:
+  `cargo clippy -p exhi-kernel --bin exhi-kernel --features process-worker-fault-smoke-test --target x86_64-unknown-none`.
+- Clippy emitted 20 existing warnings in legacy modules (`manual_is_multiple_of`, `new_without_default`, and `collapsible_if` suggestions); there were no new warnings in the process-runtime or worker-fault code.
+- No Cargo tests/build, QEMU runtime, or GitHub Actions/CI were run for this checkpoint. The earlier userland build and Clippy checks remain as previously recorded. P7 acceptance still requires runtime evidence for normal spawn/rejection/reaping and worker-fault recovery.
+
+## 2026-11-10 — Explicit TaskSpawn denial check in the worker
+
+- Added an adversarial capability check to the embedded worker: it calls `libexhi::spawn_worker()` without the `TaskSpawn` grant and requires the exact `SyscallError::AccessDenied` result. Any success or different error prints an explicit failure marker and exits.
+- The check runs in both normal worker mode (before the cooperative yield loop) and worker-fault mode (before CPL3 `UD2`). It therefore validates the grant boundary independently of the worker's termination mode.
+- Updated the normal shell and worker-fault serial drivers to require the success marker. A generic `Io` result due to the two occupied process slots does not satisfy the assertion.
+- Code-only update. User-side Clippy for `exhi-init --bins` in the normal configuration and with `worker-fault-smoke-test` is pending. No build, tests, QEMU, or CI were run.
+
+## 2026-11-10 — Worker TaskSpawn denial coverage lint-clean
+
+- User synced the capability-denial worker changes, ran `cargo fmt`, and executed Clippy for the default `exhi-init --bins` target and for the `worker-fault-smoke-test` feature configuration.
+- Both commands completed successfully with no warnings. The normal worker and fault-injection worker both compile with the exact `SyscallError::AccessDenied` assertion.
+- No tests, QEMU runtime scenarios, or GitHub Actions were run. The next acceptance evidence must come from the local serial QEMU scenarios.
+
+
+## 2026-11-10 — Worker spawn stack sizing and P7 runtime acceptance
+
+- Actions run [#513](https://github.com/mindwork64/exhiOS/actions/runs/42829639418) exposed a Double Fault when the interactive Ring 3 shell attempted to spawn a worker. The build job had passed; QEMU stopped in the shell scenario before the worker-started marker.
+- Increased the process/reaper kernel stack allocation from 5 to 17 pages: one guard page plus 16 usable pages (64 KiB). This provides headroom for the bounded `LoadedProcess` construction/rollback path on the parent process kernel stack. Fix: [69c280e](https://github.com/mindwork64/exhiOS/commit/69c280ee45d03e78b3bcb788692740372fd6baaa).
+- Re-ran Actions on the self-hosted `eqstream` runner. Build job passed; the complete QEMU runtime job passed all 30 steps. The interactive shell, worker spawn, explicit worker `TaskSpawn → AccessDenied`, rollback after post-activation failure, subsequent slot reuse, worker CPL3 fault recovery with live init, two-process scheduler/reaper lifecycle and existing platform smoke tests all passed.
+- ABI, ELF, memory, heap, console, input, driver, scheduler, syscall, libexhi, config, VFS/RAMFS unit-test jobs and all build variants passed in the build job.
+- User-side `cargo fmt` and Clippy for both normal `exhi-init --bins` and `worker-fault-smoke-test` configurations had already passed without warnings.
+- P7.1–P7.4 are accepted for the current BSP/single-CPU implementation. This does not claim SMP or persistent storage support.
